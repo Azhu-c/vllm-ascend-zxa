@@ -1,0 +1,1455 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from __future__ import annotations
+
+import itertools
+import time
+from typing import TYPE_CHECKING, Any
+
+from vllm.config import VllmConfig
+from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
+from vllm.logger import logger
+from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.output import (
+    NewRequestData,
+    SchedulerOutput,
+)
+from vllm.v1.core.sched.request_queue import (
+    SchedulingPolicy,
+    create_request_queue,
+)
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.engine import EngineCoreEventType
+from vllm.v1.metrics.stats import PrefixCacheStats
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.utils import record_function_or_nullcontext
+
+from vllm_ascend.core.dyntra_lb_config import DyntraLBConfig
+from vllm_ascend.core.dyntra_lb_kv_guard import KVAdmissionGuard
+from vllm_ascend.core.dyntra_lb_policy import DyntraLBPausePolicy
+from vllm_ascend.core.kv_blocks_routing import (
+    estimate_request_kv_blocks,
+    headroom_config,
+    kv_pool_headroom,
+    local_admission_reserve,
+)
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.scheduler import Scheduler as _SchedulerBase
+else:
+    _SchedulerBase = object
+
+
+def get_dyntra_lb_block_size(scheduler: Any) -> int:
+    """Return the effective attention block size used as DyntraLB load unit."""
+    block_size = scheduler.cache_config.block_size
+    if not isinstance(block_size, int) or block_size <= 0:
+        raise RuntimeError(f"Invalid DyntraLB block size: {block_size}")
+    return block_size
+
+
+def get_dyntra_lb_request_block_num(scheduler: Any, request: Any) -> int:
+    """Estimate a request's attention KV-cache blocks for load balancing."""
+    block_size = get_dyntra_lb_block_size(scheduler)
+    return (len(request.all_token_ids) + block_size - 1) // block_size
+
+
+def diagnostics_enabled(vllm_config: Any) -> bool:
+    """Read the diagnostic toggle independently of DyntraLB activation."""
+    additional_config = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional_config, dict):
+        return False
+
+    scheduler_config = additional_config.get("scheduler_config")
+    if not isinstance(scheduler_config, dict):
+        return False
+
+    dyntra_lb_config = scheduler_config.get("dyntra_lb_config")
+    if not isinstance(dyntra_lb_config, dict):
+        return False
+
+    return dyntra_lb_config.get("enable_diagnostics") is True
+
+
+def print_scheduler_summary(scheduler: Any, scheduler_output: Any) -> None:
+    waiting_reqs = list(itertools.chain(scheduler.waiting, scheduler.skipped_waiting))
+    lb_paused_req_ids: set[str] = getattr(
+        scheduler,
+        "_lb_paused_req_ids",
+        set(),
+    )
+
+    def is_schedulable_waiting(request: Any) -> bool:
+        return request.status == RequestStatus.WAITING or request.request_id in lb_paused_req_ids
+
+    waiting_num = sum(is_schedulable_waiting(request) for request in waiting_reqs)
+    waiting_for_remote_kvs_num = sum(request.status == RequestStatus.WAITING_FOR_REMOTE_KVS for request in waiting_reqs)
+    structured_output_waiting_status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    waiting_for_fsm_num = sum(request.status == structured_output_waiting_status for request in waiting_reqs)
+    preempted_num = sum(
+        request.status == RequestStatus.PREEMPTED and request.request_id not in lb_paused_req_ids
+        for request in waiting_reqs
+    )
+    running_block_num = sum(get_dyntra_lb_request_block_num(scheduler, request) for request in scheduler.running)
+    waiting_queue_block_num = sum(get_dyntra_lb_request_block_num(scheduler, request) for request in waiting_reqs)
+    waiting_block_num = sum(
+        get_dyntra_lb_request_block_num(scheduler, request)
+        for request in waiting_reqs
+        if is_schedulable_waiting(request)
+    )
+    logger.info(
+        "schedule() | scheduler req num: [%d, %d, %d, %d, %d, %d] | "
+        "blk num [%d, %d, %d] | block size [scheduler=%d, dyntra_lb=%d]",
+        len(scheduler.running),
+        len(waiting_reqs),
+        waiting_num,
+        waiting_for_remote_kvs_num,
+        waiting_for_fsm_num,
+        preempted_num,
+        running_block_num,
+        waiting_queue_block_num,
+        waiting_block_num,
+        scheduler.block_size,
+        get_dyntra_lb_block_size(scheduler),
+    )
+
+
+class DyntraLBPolicyMixin(_SchedulerBase):
+    """Provide DyntraLB planning and request-lifecycle policy to a scheduler.
+
+    Scheduler implementations remain responsible for invoking
+    ``_apply_load_balance_modifications`` before scheduling running requests
+    and ``_can_admit_waiting_request`` while traversing waiting requests.
+    """
+
+    running: list[Request]
+    connector_prefix_cache_stats: PrefixCacheStats | None
+    finished_req_ids: set[str]
+    reset_preempted_req_ids: set[str]
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        *args,
+        **kwargs,
+    ) -> None:
+        super().__init__(*args, vllm_config=vllm_config, **kwargs)
+
+        additional_config = vllm_config.additional_config or {}
+        scheduler_extension_config = additional_config.get("scheduler_config") or {}
+        dyntra_lb_user_config = scheduler_extension_config.get("dyntra_lb_config") or {}
+        dyntra_lb_config = DyntraLBConfig(dyntra_lb_user_config)
+        self._enable_diagnostics = dyntra_lb_config.enable_diagnostics
+        self._lb_pause_policy = DyntraLBPausePolicy(dyntra_lb_config.max_pause_steps, dyntra_lb_config.min_run_steps)
+        self.modifications: dict | None = None
+        self.lb_freeze: bool = False
+        self._lb_paused_req_ids: set[str] = set()
+        self._lb_kv_headroom = headroom_config(vllm_config)
+        self._lb_kv_waiting_for_blocks = False
+        self._lb_kv_prefetch_enabled: bool = False
+        self._lb_admission_candidates: list[Request] = []
+        self._lb_admit_req_ids: set[str] | None = None
+        self._lb_kv_guard = KVAdmissionGuard.from_config(self, vllm_config)
+        self._lb_prefetch_not_ready_req_ids: set[str] = set()
+
+    def _waiting_requests_in_schedule_order(self) -> list[Request]:
+        if self.policy == SchedulingPolicy.FCFS:
+            return [*self.skipped_waiting, *self.waiting]
+
+        waiting = list(self.waiting)
+        skipped = list(self.skipped_waiting)
+        ordered: list[Request] = []
+        waiting_idx = skipped_idx = 0
+        while waiting_idx < len(waiting) and skipped_idx < len(skipped):
+            if waiting[waiting_idx] < skipped[skipped_idx]:
+                ordered.append(waiting[waiting_idx])
+                waiting_idx += 1
+            else:
+                ordered.append(skipped[skipped_idx])
+                skipped_idx += 1
+        ordered.extend(waiting[waiting_idx:])
+        ordered.extend(skipped[skipped_idx:])
+        return ordered
+
+    def _refresh_blocked_waiting_requests(self) -> None:
+        for request in self._waiting_requests_in_schedule_order():
+            if self._is_blocked_waiting_status(request.status):
+                self._try_promote_blocked_waiting_request(request)
+
+    def _run_lb_kv_prefetch(self, selected_req_ids: set[str] | None = None) -> set[str]:
+        """Warm a bounded set of requests. Only connector completion makes them ready."""
+        if self.connector is None or not self._lb_kv_prefetch_enabled:
+            return set()
+
+        ordered = self._waiting_requests_in_schedule_order()
+        in_flight = sum(req.status == RequestStatus.WAITING_FOR_REMOTE_KVS for req in ordered)
+        kv_prefetch_limit = max(0, 2 * self.max_num_running_reqs - len(self.running) - in_flight)
+        kv_prefetch_count = 0
+        reserve = 0
+        if self._lb_kv_headroom is not None:
+            _, reserve = kv_pool_headroom(self, self._lb_kv_headroom)
+        kv_not_ready_req_ids: set[str] = set()
+        requests_to_move: list[Request] = []
+        for request in ordered:
+            if selected_req_ids is not None and request.request_id not in selected_req_ids:
+                continue
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                kv_not_ready_req_ids.add(request.request_id)
+                continue
+            if request.status not in (
+                RequestStatus.WAITING,
+                RequestStatus.PREEMPTED,
+            ):
+                continue
+            if request.num_computed_tokens != 0:
+                continue
+            if kv_prefetch_count >= kv_prefetch_limit:
+                kv_not_ready_req_ids.add(request.request_id)
+                continue
+            kv_prefetch_count += 1
+
+            (
+                new_computed_blocks,
+                num_new_local_computed_tokens,
+                request.shared_prefix_boundary,
+            ) = self.kv_cache_manager.get_computed_blocks(request)
+            ext_tokens, load_async = self.connector.get_num_new_matched_tokens(
+                request,
+                num_new_local_computed_tokens,
+            )
+            if ext_tokens is None:
+                kv_not_ready_req_ids.add(request.request_id)
+                continue
+            if not load_async or not ext_tokens:
+                continue
+
+            reserved_blocks = 0
+            if self._lb_kv_headroom is not None:
+                reserved_blocks = local_admission_reserve(self, reserve)
+            new_blocks = self._lb_allocate_slots_with_kv_guard(
+                request,
+                0,
+                num_new_computed_tokens=num_new_local_computed_tokens,
+                new_computed_blocks=new_computed_blocks,
+                num_lookahead_tokens=0,
+                num_external_computed_tokens=ext_tokens,
+                delay_cache_blocks=True,
+                full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                reserved_blocks=reserved_blocks,
+            )
+            if new_blocks is None:
+                kv_not_ready_req_ids.add(request.request_id)
+                continue
+
+            self.connector.update_state_after_alloc(
+                request,
+                self.kv_cache_manager.get_blocks(request.request_id),
+                ext_tokens,
+            )
+            request.num_computed_tokens = num_new_local_computed_tokens + ext_tokens
+            request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+            kv_not_ready_req_ids.add(request.request_id)
+            self._inflight_prefills.add(request)
+            if request in self.waiting:
+                requests_to_move.append(request)
+
+        if requests_to_move:
+            self.waiting.remove_requests(requests_to_move)
+            for request in requests_to_move:
+                self.skipped_waiting.add_request(request)
+        return kv_not_ready_req_ids
+
+    def prepare_dyntra_lb_step(self) -> list[Request]:
+        """Prepare requests for the next cross-rank load-balancing decision."""
+        self._refresh_blocked_waiting_requests()
+        kv_not_ready_req_ids = self._run_lb_kv_prefetch()
+        self._lb_prefetch_not_ready_req_ids = kv_not_ready_req_ids
+        # Prefetch can move requests into skipped_waiting. Take the snapshot afterwards.
+        ordered = self._waiting_requests_in_schedule_order()
+        self._lb_admission_candidates = [
+            request
+            for request in ordered
+            if request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and request.request_id not in kv_not_ready_req_ids
+            and not self._has_pending_deliverable_output(request)
+        ]
+        if self._enable_diagnostics:
+            logger.info(
+                "[dyntra_lb_kv_ready] step=%d phase=prepare ready=%d waiting_for_kv=%d prefetch_deferred=%d",
+                self.current_step,
+                len(self._lb_admission_candidates),
+                sum(request.status == RequestStatus.WAITING_FOR_REMOTE_KVS for request in ordered),
+                len(kv_not_ready_req_ids),
+            )
+        return self._lb_admission_candidates
+
+    def _lb_can_apply_pair(self, plan: dict) -> bool:
+        """Check every Out before pausing any of them. KV checks follow separately."""
+        if plan["freeze"] or self._pause_state != PauseState.UNPAUSED:
+            return False
+        for side, queue in (("out", self.running), ("in", self._lb_admission_candidates)):
+            key = side + "_req_ids"
+            sizes = plan[side + "_blk"]
+            if key not in plan:
+                # Legacy block-only plans: bind IDs only for an unambiguous selection.
+                remaining = list(sizes)
+                plan[key] = []
+                for req in queue:
+                    size = get_dyntra_lb_request_block_num(self, req)
+                    if size in sizes:
+                        if size not in remaining:
+                            return False
+                        remaining.remove(size)
+                        plan[key].append(req.request_id)
+            ids = plan[key]
+            if not ids or len(ids) != len(sizes) or len(set(ids)) != len(ids):
+                return False
+        outgoing, incoming = plan["out_req_ids"], plan["in_req_ids"]
+        running = {req.request_id: req for req in self.running}
+        if any(rid in running for rid in incoming):
+            return False
+        for rid in outgoing:
+            req = running.get(rid)
+            if req is None or self.requests.get(rid) is not req or req.status != RequestStatus.RUNNING:
+                return False
+            if not self._lb_pause_policy.can_pause(rid, self.current_step):
+                return False
+        occupied = len(self.running) + self.num_waiting_for_streaming_input
+        return occupied - len(outgoing) + len(incoming) <= self.max_num_running_reqs
+
+    def _lb_plan_fits(self, plan: dict) -> bool:
+        """Recheck physical capacity before a single running request is paused."""
+        if self._lb_kv_guard is not None and not self._lb_kv_guard.plan_fits(self, plan):
+            return False
+        if self._lb_kv_headroom is None or not plan.get("in_req_ids"):
+            return True
+        free, reserve = kv_pool_headroom(self, self._lb_kv_headroom)
+        budget = max(0, free - local_admission_reserve(self, reserve))
+        for request_id in plan["in_req_ids"]:
+            candidate = self.requests.get(request_id)
+            if candidate is None:
+                return False
+            budget -= estimate_request_kv_blocks(self, candidate, 0)
+            if budget < 0:
+                self._lb_kv_waiting_for_blocks = True
+                return False
+        return True
+
+    def _apply_load_balance_modifications(self) -> None:
+        self._lb_admit_req_ids = None
+        # The plan references one snapshot. Clear it even if a guard rejects it.
+        modifications, self.modifications = self.modifications, None
+        paired = bool(
+            modifications
+            and (modifications.get("out_req_ids") or modifications.get("out_blk"))
+            and (modifications.get("in_req_ids") or modifications.get("in_blk"))
+        )
+        if paired:
+            # Legacy block-only plans can have IDs bound by the precheck.
+            modifications = dict(modifications)
+            if not self._lb_can_apply_pair(modifications) or self._lb_defer_unready_exchange(modifications):
+                modifications = None
+        if modifications is not None and not self._lb_plan_fits(modifications):
+            modifications = None
+        if paired and modifications is None:
+            # None allows all Waiting requests. Defer this local batch for
+            # one step, still allowing the overdue policy below to take priority.
+            self._lb_admit_req_ids = set()
+        self.lb_freeze = paired if modifications is None else modifications["freeze"]
+        scheduled_timestamp = time.monotonic()
+        overdue = set(self._lb_pause_policy.overdue(self.current_step))
+        if modifications is not None:
+            self._lb_apply_plan(modifications, scheduled_timestamp)
+        if overdue:
+            self._lb_prioritize_overdue(overdue, scheduled_timestamp)
+
+    def _lb_apply_plan(self, modifications: dict, scheduled_timestamp: float) -> None:
+        # New plans carry request IDs resolved from snapshot positions.
+        # Keep the block form for callers using the original policy hook.
+        out_ids = set(modifications["out_req_ids"]) if "out_req_ids" in modifications else None
+        remaining_out = list(modifications["out_blk"])
+        for req in list(self.running):
+            if out_ids is not None:
+                selected = req.request_id in out_ids
+            else:
+                blk_num = get_dyntra_lb_request_block_num(self, req)
+                selected = blk_num in remaining_out
+            if selected and self._lb_pause_policy.can_pause(req.request_id, self.current_step):
+                if out_ids is None:
+                    remaining_out.remove(blk_num)
+                self.running.remove(req)
+                self._lb_pause_request(req, scheduled_timestamp)
+
+        if "in_req_ids" in modifications:
+            self._lb_admit_req_ids = set() if self.lb_freeze else set(modifications["in_req_ids"])
+        else:
+            remaining_in = [] if self.lb_freeze else list(modifications["in_blk"])
+            self._lb_admit_req_ids = set()
+            for req in self._lb_admission_candidates:
+                blk_num = get_dyntra_lb_request_block_num(self, req)
+                if blk_num in remaining_in:
+                    remaining_in.remove(blk_num)
+                    self._lb_admit_req_ids.add(req.request_id)
+
+    def _lb_prioritize_overdue(self, overdue: set[str], scheduled_timestamp: float) -> None:
+        """Let overdue resumes bypass a freeze without bypassing the allocator."""
+        if self._lb_admit_req_ids is not None:
+            self._lb_admit_req_ids.update(overdue)
+        self.lb_freeze = False
+        due_requests = [
+            r
+            for r in self._waiting_requests_in_schedule_order()
+            if r.request_id in overdue and not self._has_pending_deliverable_output(r)
+        ]
+        if self.policy == SchedulingPolicy.FCFS:
+            due_requests.sort(key=lambda r: self._lb_pause_policy.paused_at[r.request_id])
+        # Give overdue requests first access to released slots. The normal
+        # KV, async-output, token-budget, and LoRA checks still apply.
+        self.waiting.remove_requests(due_requests)
+        self.skipped_waiting.remove_requests(due_requests)
+        for req in reversed(due_requests):
+            self.skipped_waiting.prepend_request(req)
+        slots_needed = min(len(due_requests), self.max_num_running_reqs) - (
+            self.max_num_running_reqs - len(self.running)
+        )
+        victims = (
+            sorted(self.running, key=lambda r: (r.priority, r.arrival_time), reverse=True)
+            if self.policy == SchedulingPolicy.PRIORITY
+            else list(reversed(self.running))
+        )
+        for req in victims:
+            if slots_needed <= 0:
+                break
+            if self.policy == SchedulingPolicy.PRIORITY and all(req < due for due in due_requests):
+                continue
+            if self._lb_pause_policy.can_pause(req.request_id, self.current_step):
+                self.running.remove(req)
+                self._lb_pause_request(req, scheduled_timestamp)
+                slots_needed -= 1
+
+    def _reclaim_idle_paused_kv(self, timestamp: float) -> Request | None:
+        """Use native recompute preemption only if a stalled rank cannot make progress."""
+        if self.running or self._inflight_prefills:
+            return None
+        paused = self._lb_pause_policy.paused_at
+        victims = [
+            (queue, req)
+            for queue in (self.waiting, self.skipped_waiting)
+            for req in queue
+            if req.request_id in self._lb_paused_req_ids
+            and req.status == RequestStatus.PREEMPTED
+            and req.num_in_flight_tokens == 0
+        ]
+        if not victims:
+            return None
+        queue, victim = max(victims, key=lambda entry: paused.get(entry[1].request_id, -1))
+        queue.remove_requests((victim,))
+        # Native preemption handles cache ownership and deferred reclaim.
+        victim.status = RequestStatus.RUNNING
+        self._preempt_request(victim, timestamp)
+        return victim
+
+    def _can_admit_waiting_request(self, request: Request) -> bool:
+        return self._lb_admit_req_ids is None or request.request_id in self._lb_admit_req_ids
+
+    @staticmethod
+    def _scheduler_output_supports(field_name: str) -> bool:
+        fields = getattr(SchedulerOutput, "__dataclass_fields__", {})
+        return field_name in fields
+
+    def _has_pending_deliverable_output(self, request: Request) -> bool:
+        if getattr(request, "num_stale_output_tokens", 0) > 0:
+            return not request.drop_stale_output
+        # LB pauses retain KV and do not call native _preempt_request. A token
+        # can still be in flight when the native stale counter exists but is 0.
+        return request.request_id in self._lb_paused_req_ids and getattr(request, "num_in_flight_tokens", 0) > 0
+
+    def _get_connector_computed_blocks(
+        self,
+        request: Request,
+    ) -> tuple[KVCacheBlocks, int, int, bool, bool]:
+        get_for_connector = getattr(
+            self.kv_cache_manager,
+            "get_computed_blocks_for_connector",
+            None,
+        )
+        truncate_blocks = getattr(
+            self.kv_cache_manager,
+            "truncate_computed_blocks",
+            None,
+        )
+        if callable(get_for_connector) and callable(truncate_blocks):
+            blocks, num_local, shared_boundary, hit_diverged = get_for_connector(request)
+            return blocks, num_local, shared_boundary, hit_diverged, True
+
+        # vLLM v0.26 keeps this hybrid/Mamba connector lookup in Scheduler
+        # instead of KVCacheManager. Preserve that release's behavior.
+        coordinator = self.kv_cache_manager.coordinator
+        if self.has_mamba_layers and isinstance(
+            coordinator,
+            HybridKVCacheCoordinator,
+        ):
+            computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
+                request.block_hashes,
+                request.num_tokens - 1,
+            )
+            blocks = self.kv_cache_manager.create_kv_cache_blocks(computed)
+            num_local = max(per_group_hits)
+            if self.kv_cache_manager.log_stats:
+                assert self.kv_cache_manager.prefix_cache_stats is not None
+                self.kv_cache_manager.prefix_cache_stats.record(
+                    num_tokens=request.num_tokens,
+                    num_hits=num_local,
+                    preempted=request.num_preemptions > 0,
+                )
+            return blocks, num_local, 0, False, False
+
+        blocks, num_local, shared_boundary = self.kv_cache_manager.get_computed_blocks(request)
+        return blocks, num_local, shared_boundary, False, False
+
+    def _record_prefix_cache_stats(
+        self,
+        request: Request,
+        num_local_tokens: int,
+    ) -> None:
+        record_stats = getattr(
+            self.kv_cache_manager,
+            "record_prefix_cache_stats",
+            None,
+        )
+        if callable(record_stats):
+            record_stats(request, num_local_tokens)
+
+    def _preempt_request(
+        self,
+        request: Request,
+        timestamp: float,
+        drop_stale_output: bool = False,
+    ) -> None:
+        self._lb_paused_req_ids.discard(request.request_id)
+        self._lb_pause_policy.discard(request.request_id)
+        if hasattr(request, "num_stale_output_tokens"):
+            super()._preempt_request(
+                request,
+                timestamp,
+                drop_stale_output=drop_stale_output,
+            )
+        else:
+            # Compatibility with vLLM releases before stale async output
+            # tracking was added to Request and Scheduler._preempt_request.
+            super()._preempt_request(request, timestamp)
+
+    def _lb_pause_request(
+        self,
+        request: Request,
+        timestamp: float,
+    ) -> None:
+        """Pause a request for DyntraLB load balancing without freeing KV."""
+        assert request.status == RequestStatus.RUNNING, "Only running requests can be lb-paused"
+        request.status = RequestStatus.PREEMPTED
+        self._lb_paused_req_ids.add(request.request_id)
+        self._lb_pause_policy.pause(request.request_id, self.current_step)
+        if self._enable_diagnostics:
+            logger.info("DYNTRA_LB_PAUSE request_id=%s", request.request_id)
+        if self.log_stats:
+            request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
+        self.waiting.prepend_request(request)
+
+    def _handle_stopped_request(self, request: Request) -> bool:
+        was_preempted = request.status != RequestStatus.RUNNING
+        finished = super()._handle_stopped_request(request)
+        if was_preempted:
+            self.skipped_waiting.remove_requests((request,))
+        return finished
+
+    def _update_after_schedule(
+        self,
+        scheduler_output: SchedulerOutput,
+    ) -> None:
+        super()._update_after_schedule(scheduler_output)
+        for req_id in scheduler_output.num_scheduled_tokens:
+            self._lb_paused_req_ids.discard(req_id)
+            self._lb_pause_policy.resume(req_id, self.current_step)
+
+    def _free_request(
+        self,
+        request: Request,
+        delay_free_blocks: bool = False,
+    ) -> dict[str, Any] | None | tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        self._lb_paused_req_ids.discard(request.request_id)
+        self._lb_pause_policy.discard(request.request_id)
+        return super()._free_request(request, delay_free_blocks)
+
+    def _lb_allocate_slots_with_kv_guard(self, request: Request, num_new_tokens: int, **kwargs) -> KVCacheBlocks | None:
+        if self._lb_kv_guard is None:
+            return self.kv_cache_manager.allocate_slots(request, num_new_tokens, **kwargs)
+        return self._lb_kv_guard.allocate(self, request, num_new_tokens, **kwargs)
+
+    def _lb_defer_unready_exchange(self, modifications: dict | None) -> bool:
+        """Fence a paired Out/In plan before any optional Running pause."""
+        if not modifications:
+            return False
+        outgoing = modifications.get("out_req_ids") or modifications.get("out_blk")
+        incoming = modifications.get("in_req_ids") or modifications.get("in_blk")
+        if not outgoing or not incoming:
+            # Fill-only admission and independent Out-only optimization retain
+            # their existing native capacity/status checks and pause policy.
+            return False
+
+        waiting = {request.request_id: request for request in self._waiting_requests_in_schedule_order()}
+        ready_snapshot = {req.request_id: req for req in self._lb_admission_candidates}
+        unresolved = False
+        if "in_req_ids" in modifications:
+            incoming_ids = list(modifications["in_req_ids"])
+        else:
+            # Legacy block-only callers need a complete multiset match.
+            remaining = list(modifications["in_blk"])
+            incoming_ids = []
+            for request in self._lb_admission_candidates:
+                blocks = get_dyntra_lb_request_block_num(self, request)
+                if blocks in remaining:
+                    remaining.remove(blocks)
+                    incoming_ids.append(request.request_id)
+            unresolved = bool(remaining)
+
+        blocked = []
+        for request_id in incoming_ids:
+            request = self.requests.get(request_id)
+            if request is None or waiting.get(request_id) is not request:
+                blocked.append((request_id, "missing_or_not_waiting"))
+                continue
+            if ready_snapshot.get(request_id) is not request:
+                blocked.append((request_id, "not_in_ready_snapshot"))
+                continue
+            if self._is_blocked_waiting_status(request.status):
+                self._try_promote_blocked_waiting_request(request)
+            if request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                blocked.append((request_id, str(request.status)))
+            elif request_id in self._lb_prefetch_not_ready_req_ids:
+                blocked.append((request_id, "prefetch_not_ready"))
+            elif self._has_pending_deliverable_output(request):
+                blocked.append((request_id, "pending_deliverable_output"))
+
+        defer = unresolved or not incoming_ids or bool(blocked)
+        if defer and self._enable_diagnostics:
+            logger.info(
+                "[dyntra_lb_kv_ready] step=%d phase=apply action=defer_exchange "
+                "unresolved=%s blocked=%s retained_running=%d",
+                self.current_step,
+                unresolved,
+                blocked,
+                len(self.running),
+            )
+        return defer
+
+
+class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
+    prefill_capacity_bound: bool
+
+    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        self.current_step += 1
+        self._lb_kv_waiting_for_blocks = False
+        # NOTE(woosuk) on the scheduling algorithm:
+        # There's no "decoding phase" nor "prefill phase" in the scheduler.
+        # Each request just has the num_computed_tokens and
+        # num_tokens_with_spec. num_tokens_with_spec =
+        # len(prompt_token_ids) + len(output_token_ids) + len(spec_token_ids).
+        # At each step, the scheduler tries to assign tokens to the requests
+        # so that each request's num_computed_tokens can catch up its
+        # num_tokens_with_spec. This is general enough to cover
+        # chunked prefills, prefix caching, speculative decoding,
+        # and the "jump decoding" optimization in the future.
+
+        scheduled_new_reqs: list[Request] = []
+        scheduled_resumed_reqs: list[Request] = []
+        scheduled_running_reqs: list[Request] = []
+        preempted_reqs: list[Request] = []
+
+        # delta for dyntra_lb: apply cross-rank load-balancing decisions.
+        self._apply_load_balance_modifications()
+
+        req_to_new_blocks: dict[str, KVCacheBlocks] = {}
+        num_scheduled_tokens: dict[str, int] = {}
+        token_budget = self.max_num_scheduled_tokens
+        if self._pause_state == PauseState.PAUSED_ALL:
+            # Do not schedule any requests when paused.
+            token_budget = 0
+
+        # Encoder-related.
+        scheduled_encoder_inputs: dict[str, list[int]] = {}
+        encoder_compute_budget = self.max_num_encoder_input_tokens
+        # Spec decode-related.
+        scheduled_spec_decode_tokens: dict[str, list[int]] = {}
+        # Whether the running batch contains any prefill requests.
+        prefill_scheduled = False
+
+        # For logging.
+        scheduled_timestamp = time.monotonic()
+
+        self.kv_cache_manager.new_step_starts()
+
+        # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
+        # all prefill compute unless saturated.
+        defer_prefills = (throttle_prefills and not self.prefill_capacity_bound) and any(
+            not r.is_prefill_chunk for r in self.running
+        )
+
+        # First, schedule the RUNNING requests.
+        req_index = 0
+        while req_index < len(self.running) and token_budget > 0:
+            request = self.running[req_index]
+
+            if (
+                request.num_output_placeholders > 0
+                # This is (num_computed_tokens + 1) - (num_output_placeholders - 1).
+                # Since output placeholders are also included in the computed tokens
+                # count, we subtract (num_output_placeholders - 1) to remove any draft
+                # tokens, so that we can be sure no further steps are needed even if
+                # they are all rejected.
+                and request.num_computed_tokens + 2 - request.num_output_placeholders
+                >= request.num_prompt_tokens + request.max_tokens
+            ):
+                # Async scheduling: Avoid scheduling an extra step when we are sure that
+                # the previous step has reached request.max_tokens. We don't schedule
+                # partial draft tokens since this prevents uniform decode optimizations.
+                req_index += 1
+                continue
+
+            if self.current_step < request.next_decode_eligible_step:
+                # V2+PP+async: enforce `pp_size` steps between same-req decodes
+                # to match worker-side sampled-tokens broadcast slot ring cadence.
+                req_index += 1
+                continue
+
+            if defer_prefills and request.is_prefill_chunk:
+                # DP prefill balancing: defer this in-progress prefill chunk to a
+                # cadence-aligned step; decodes still run to fill this step.
+                req_index += 1
+                continue
+
+            num_new_tokens = (
+                request.num_tokens_with_spec + request.num_output_placeholders - request.num_computed_tokens
+            )
+            if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
+                num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+            num_new_tokens = min(num_new_tokens, token_budget)
+
+            # Make sure the input position does not exceed the max model len.
+            # This is necessary when using spec decoding.
+            num_new_tokens = min(
+                num_new_tokens,
+                self.max_model_len - request.num_computed_tokens - self.num_sampled_tokens_per_step,
+            )
+
+            # Schedule encoder inputs.
+            encoder_inputs_to_schedule = None
+            external_load_encoder_input: list[int] = []
+            new_encoder_compute_budget = encoder_compute_budget
+            if request.has_encoder_inputs:
+                (
+                    encoder_inputs_to_schedule,
+                    num_new_tokens,
+                    new_encoder_compute_budget,
+                    external_load_encoder_input,
+                ) = self._try_schedule_encoder_inputs(
+                    request,
+                    request.num_computed_tokens,
+                    num_new_tokens,
+                    encoder_compute_budget,
+                    shift_computed_tokens=1 if self.use_eagle else 0,
+                )
+
+            if self.need_mamba_block_aligned_split:
+                num_new_tokens = self._mamba_block_aligned_split(request, num_new_tokens)
+
+            if num_new_tokens == 0:
+                # The request cannot be scheduled because one of the following
+                # reasons:
+                # 1. No new tokens to schedule. This may happen when
+                #    (1) PP>1 and we have already scheduled all prompt tokens
+                #    but they are not finished yet.
+                #    (2) Async scheduling and the request has reached to either
+                #    its max_total_tokens or max_model_len.
+                # 2. The encoder budget is exhausted.
+                # 3. The encoder cache is exhausted.
+                # 4. Insufficient budget for a block-aligned chunk in hybrid
+                #    models with mamba cache mode \"align\".
+                # NOTE(woosuk): Here, by doing `continue` instead of `break`,
+                # we do not strictly follow the FCFS scheduling policy and
+                # allow the lower-priority requests to be scheduled.
+                req_index += 1
+                continue
+
+            # Schedule newly needed KV blocks for the request.
+            with record_function_or_nullcontext("schedule: allocate_slots"):
+                while True:
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_new_tokens,
+                        num_lookahead_tokens=self.num_lookahead_tokens,
+                    )
+
+                    if new_blocks is not None:
+                        # The request can be scheduled.
+                        break
+
+                    # The request cannot be scheduled.
+                    # Preempt the lowest-priority request.
+                    if self.policy == SchedulingPolicy.PRIORITY:
+                        preempted_req = max(
+                            self.running,
+                            key=lambda r: (r.priority, r.arrival_time),
+                        )
+                        self.running.remove(preempted_req)
+                        if preempted_req in scheduled_running_reqs:
+                            preempted_req_id = preempted_req.request_id
+                            scheduled_running_reqs.remove(preempted_req)
+                            token_budget += num_scheduled_tokens.pop(preempted_req_id)
+                            req_to_new_blocks.pop(preempted_req_id)
+                            scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            preempted_encoder_inputs = scheduled_encoder_inputs.pop(preempted_req_id, None)
+                            if preempted_encoder_inputs:
+                                # Restore encoder compute budget if the preempted
+                                # request had encoder inputs scheduled in this step.
+                                num_embeds_to_restore = sum(
+                                    preempted_req.get_num_encoder_embeds(i) for i in preempted_encoder_inputs
+                                )
+                                encoder_compute_budget += num_embeds_to_restore
+                            req_index -= 1
+                    else:
+                        preempted_req = self.running.pop()
+
+                    self._preempt_request(
+                        preempted_req,
+                        scheduled_timestamp,
+                        drop_stale_output=getattr(
+                            self,
+                            "requires_kv_delivery",
+                            False,
+                        ),
+                    )
+                    preempted_reqs.append(preempted_req)
+                    if preempted_req == request:
+                        # No more request to preempt. Cannot schedule this request.
+                        break
+
+            if new_blocks is None:
+                # Cannot schedule this request.
+                break
+
+            # Schedule the request.
+            scheduled_running_reqs.append(request)
+            prefill_scheduled |= request.is_prefill_chunk
+            request_id = request.request_id
+            req_to_new_blocks[request_id] = new_blocks
+            num_scheduled_tokens[request_id] = num_new_tokens
+            token_budget -= num_new_tokens
+            req_index += 1
+
+            # Speculative decode related.
+            if request.spec_token_ids:
+                num_scheduled_spec_tokens = (
+                    num_new_tokens + request.num_computed_tokens - request.num_tokens - request.num_output_placeholders
+                )
+                if num_scheduled_spec_tokens > 0:
+                    spec_token_ids = request.spec_token_ids
+                    if len(spec_token_ids) > num_scheduled_spec_tokens:
+                        spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
+                    scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
+
+                # New spec tokens will be set in `update_draft_token_ids` before the
+                # next step when applicable.
+                request.spec_token_ids = []
+
+            # Encoder-related.
+            if encoder_inputs_to_schedule:
+                scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
+                # Allocate the encoder cache.
+                for i in encoder_inputs_to_schedule:
+                    self.encoder_cache_manager.allocate(request, i)
+                    if self.ec_connector is not None:
+                        self.ec_connector.update_state_after_alloc(request, i)
+                encoder_compute_budget = new_encoder_compute_budget
+            if external_load_encoder_input:
+                for i in external_load_encoder_input:
+                    self.encoder_cache_manager.allocate(request, i)
+                    if self.ec_connector is not None:
+                        self.ec_connector.update_state_after_alloc(request, i)
+
+        # Record the LoRAs in scheduled_running_reqs
+        scheduled_loras: set[int] = set()
+        if self.lora_config:
+            scheduled_loras = set(
+                req.lora_request.lora_int_id
+                for req in scheduled_running_reqs
+                if req.lora_request and req.lora_request.lora_int_id > 0
+            )
+            assert len(scheduled_loras) <= self.lora_config.max_loras
+
+        # Next, schedule the WAITING requests.
+        if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+            step_skipped_waiting = create_request_queue(self.policy)
+            reserve = 0
+            if self._lb_kv_headroom is not None and (self.waiting or self.skipped_waiting):
+                _, reserve = kv_pool_headroom(self, self._lb_kv_headroom)
+
+            while (self.waiting or self.skipped_waiting) and token_budget > 0:
+                # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
+                # in `running` but still hold a model-runner request slot.
+                num_running = len(self.running) + self.num_waiting_for_streaming_input
+                if num_running >= self.max_num_running_reqs:
+                    break
+
+                request_queue = self._select_waiting_queue_for_scheduling()
+                assert request_queue is not None
+
+                request = request_queue.peek_request()
+                request_id = request.request_id
+
+                # try to promote blocked statuses while traversing skipped queue.
+                if self._is_blocked_waiting_status(request.status) and not self._try_promote_blocked_waiting_request(
+                    request
+                ):
+                    if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                        logger.debug(
+                            "%s is still in WAITING_FOR_REMOTE_KVS state.",
+                            request_id,
+                        )
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
+                if self._has_pending_deliverable_output(request):
+                    # Deliverable stale output still in flight: resuming now
+                    # could resample a position that output later delivers.
+                    # It drains within the pipeline depth.
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
+                # delta for dyntra_lb: admit requests selected by the load-balancing plan.
+                if not self._can_admit_waiting_request(request):
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
+                # Check that adding the request still respects the max_loras
+                # constraint.
+                if (
+                    self.lora_config
+                    and request.lora_request
+                    and (
+                        len(scheduled_loras) == self.lora_config.max_loras
+                        and request.lora_request.lora_int_id not in scheduled_loras
+                    )
+                ):
+                    # Scheduling would exceed max_loras, skip.
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
+                num_external_computed_tokens = 0
+                load_kv_async = False
+                connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
+                did_prefix_cache_lookup = False
+
+                # Get already-cached tokens.
+                if request.num_computed_tokens == 0:
+                    did_prefix_cache_lookup = True
+                    hit_diverged = False
+                    # Get locally-cached tokens.
+                    if self.connector is not None:
+                        # A KV connector transfers the missing suffix, which needs a
+                        # hybrid-aware lookup that can diverge across groups.
+                        (
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            request.shared_prefix_boundary,
+                            hit_diverged,
+                            supports_partial_tail,
+                        ) = self._get_connector_computed_blocks(request)
+                    else:
+                        (
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            # Marconi shared-prefix junction to pin; 0 if none.
+                            request.shared_prefix_boundary,
+                        ) = self.kv_cache_manager.get_computed_blocks(request)
+
+                    # Get externally-cached tokens if using a KVConnector.
+                    if self.connector is not None:
+                        # Present a block-aligned local hit to the connector so
+                        # a strictly longer remote hit can supersede a local
+                        # sub-block tail without racing its copy-on-write.
+                        partial_tail = num_new_local_computed_tokens % self.block_size if supports_partial_tail else 0
+                        block_aligned_local = num_new_local_computed_tokens - partial_tail
+                        ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
+                            request, block_aligned_local
+                        )
+
+                        if ext_tokens is None:
+                            # The request cannot be scheduled because
+                            # the KVConnector couldn't determine
+                            # the number of matched tokens.
+                            request_queue.pop_request()
+                            step_skipped_waiting.prepend_request(request)
+                            continue
+
+                        if partial_tail and ext_tokens > partial_tail:
+                            # Remote strictly exceeds the full local hit: drop the
+                            # sub-block tail so no CoW is needed, and let the load
+                            # cover it. Trim the partial block out of the local
+                            # computed blocks so it is not adopted from the cache.
+                            new_computed_blocks = self.kv_cache_manager.truncate_computed_blocks(
+                                new_computed_blocks,
+                                block_aligned_local,
+                            )
+                            num_new_local_computed_tokens = block_aligned_local
+                            num_external_computed_tokens = ext_tokens
+                        elif partial_tail:
+                            # Remote does not exceed the full local hit: keep the
+                            # local sub-block tail and load nothing external.
+                            num_external_computed_tokens = 0
+                            # Nothing to load remotely -> not an async-load step;
+                            # clearing avoids the `load_kv_async` assert below.
+                            load_kv_async = False
+                        else:
+                            num_external_computed_tokens = ext_tokens
+
+                        if hit_diverged and num_external_computed_tokens == 0:
+                            # No external tokens back the deeper local hit, so its
+                            # resume boundary would have no valid Mamba state.
+                            # Reconcile to the boundary every group agrees on.
+                            (
+                                new_computed_blocks,
+                                num_new_local_computed_tokens,
+                                request.shared_prefix_boundary,
+                            ) = self.kv_cache_manager.get_computed_blocks(request)
+
+                        connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
+                        connector_prefix_cache_hits = num_external_computed_tokens
+
+                    # Total computed tokens (local + external).
+                    num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
+                    assert num_computed_tokens <= request.num_tokens
+
+                    # Skip request with pending mm encoding prefetches
+                    if (
+                        self.ec_connector is not None
+                        and request.mm_features
+                        and not self.ec_connector.ensure_cache_available(request, num_computed_tokens)
+                    ):
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
+
+                    # Track first scheduled prefill, not post-preemption repeat prefills
+                    if request.prefill_stats and request.num_preemptions <= 0:
+                        assert num_computed_tokens <= request.num_prompt_tokens
+                        request.prefill_stats.set(
+                            num_prompt_tokens=request.num_prompt_tokens,
+                            num_local_cached_tokens=num_new_local_computed_tokens,
+                            num_external_cached_tokens=num_external_computed_tokens,
+                        )
+                else:
+                    # KVTransfer: WAITING reqs have num_computed_tokens > 0
+                    # after async KV recvs are completed.
+                    new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
+                    num_new_local_computed_tokens = 0
+                    num_computed_tokens = request.num_computed_tokens
+
+                encoder_inputs_to_schedule = None
+                external_load_encoder_input = []
+                new_encoder_compute_budget = encoder_compute_budget
+                pad_spec_decode = False
+
+                if load_kv_async:
+                    # KVTransfer: loading remote KV, do not allocate for new work.
+                    assert num_external_computed_tokens > 0
+                    num_new_tokens = 0
+                elif defer_prefills and num_computed_tokens < request.num_tokens - 1:
+                    # DP prefill balancing: defer this step's local prefill
+                    # compute to a cadence-aligned step.
+                    break
+                else:
+                    # Number of tokens to be scheduled.
+                    # We use `request.num_tokens` instead of
+                    # `request.num_prompt_tokens` to consider the resumed
+                    # requests, which have output tokens.
+                    num_new_tokens = request.num_tokens - num_computed_tokens
+
+                    # Pad new decode requests to uniform spec decoding size to
+                    # preserve full cudagraph for this step.
+                    # Not for diffusion where draft tokens can't be padded.
+                    if (
+                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        and self.num_sampled_tokens_per_step > 0
+                        and num_new_tokens == 1
+                        and (scheduled_running_reqs and not prefill_scheduled)
+                    ):
+                        num_new_tokens = 1 + self.num_spec_tokens
+                        if num_new_tokens > token_budget or num_computed_tokens + num_new_tokens > self.max_model_len:
+                            # Prefer to not schedule than schedule un-padded here.
+                            break
+                        pad_spec_decode = True
+
+                    threshold = self.scheduler_config.long_prefill_token_threshold
+                    if 0 < threshold < num_new_tokens:
+                        num_new_tokens = threshold
+
+                    # chunked prefill has to be enabled explicitly to allow
+                    # pooling requests to be chunked
+                    if not self.scheduler_config.enable_chunked_prefill and num_new_tokens > token_budget:
+                        # If chunked_prefill is disabled,
+                        # we can stop the scheduling here.
+                        break
+
+                    num_new_tokens = min(num_new_tokens, token_budget)
+                    assert num_new_tokens > 0
+
+                    # Schedule encoder inputs.
+                    if request.has_encoder_inputs:
+                        (
+                            encoder_inputs_to_schedule,
+                            num_new_tokens,
+                            new_encoder_compute_budget,
+                            external_load_encoder_input,
+                        ) = self._try_schedule_encoder_inputs(
+                            request,
+                            num_computed_tokens,
+                            num_new_tokens,
+                            encoder_compute_budget,
+                            shift_computed_tokens=1 if self.use_eagle else 0,
+                        )
+                        if num_new_tokens == 0:
+                            # The request cannot be scheduled.
+                            break
+
+                # Skip block alignment when setting up async receive (no local work).
+                if self.need_mamba_block_aligned_split and not load_kv_async:
+                    num_new_tokens = self._mamba_block_aligned_split(
+                        request,
+                        num_new_tokens,
+                        num_new_local_computed_tokens,
+                        num_external_computed_tokens,
+                    )
+                    if num_new_tokens == 0:
+                        break
+
+                # During async KV load, no forward pass is run yet.
+                # Allocate speculative lookahead slots later to avoid
+                # mismatching local and remote block counts.
+                limit_lookahead_tokens = load_kv_async and self.num_lookahead_tokens > 0
+                effective_lookahead_tokens = 0 if limit_lookahead_tokens else self.num_lookahead_tokens
+
+                # Determine if we need to allocate cross-attention blocks.
+                num_encoder_tokens = 0
+                if self.is_encoder_decoder and request.has_encoder_inputs and encoder_inputs_to_schedule:
+                    num_encoder_tokens = sum(request.get_num_encoder_embeds(i) for i in encoder_inputs_to_schedule)
+
+                reserved_blocks = 0
+                if self._lb_kv_headroom is not None:
+                    if request_id in self._lb_paused_req_ids:
+                        # A resident resume can make progress and eventually free KV.
+                        # In-flight arrivals retain their native reservations.
+                        reserved_blocks = self._inflight_prefill_reserved_blocks()
+                    else:
+                        reserved_blocks = local_admission_reserve(self, reserve)
+                elif load_kv_async:
+                    # An async load holds its blocks for the whole transfer with
+                    # no forward progress and isn't preemptible here. Admit it
+                    # only if it fits in (free - other in-flight reservations), to
+                    # avoid deadlock and predictable preemptions.
+                    reserved_blocks = self._inflight_prefill_reserved_blocks()
+
+                new_blocks = self._lb_allocate_slots_with_kv_guard(
+                    request,
+                    num_new_tokens,
+                    num_new_computed_tokens=num_new_local_computed_tokens,
+                    new_computed_blocks=new_computed_blocks,
+                    num_lookahead_tokens=effective_lookahead_tokens,
+                    num_external_computed_tokens=num_external_computed_tokens,
+                    delay_cache_blocks=load_kv_async,
+                    num_encoder_tokens=num_encoder_tokens,
+                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                    reserved_blocks=reserved_blocks,
+                    # The configured reserve already includes the native watermark.
+                    has_scheduled_reqs=bool(self.running) and self._lb_kv_headroom is None,
+                )
+
+                if new_blocks is None:
+                    # The request cannot be scheduled.
+
+                    # NOTE: we need to untouch the request from the encode cache
+                    # manager
+                    if request.has_encoder_inputs:
+                        self.encoder_cache_manager.free(request)
+                    if self._lb_kv_headroom is not None or self._lb_kv_guard is not None:
+                        self._lb_kv_waiting_for_blocks = True
+                        victim = self._reclaim_idle_paused_kv(scheduled_timestamp)
+                        if victim is not None:
+                            preempted_reqs.append(victim)
+                    break
+
+                # KVTransfer: the connector uses this info to determine
+                # if a load is needed. Note that
+                # This information is used to determine if a load is
+                # needed for this request.
+                if self.connector is not None:
+                    self.connector.update_state_after_alloc(
+                        request,
+                        self.kv_cache_manager.get_blocks(request_id),
+                        num_external_computed_tokens,
+                    )
+                    if self.connector_prefix_cache_stats is not None and connector_prefix_cache_queries != 0:
+                        self.connector_prefix_cache_stats.record(
+                            num_tokens=connector_prefix_cache_queries,
+                            num_hits=connector_prefix_cache_hits,
+                            preempted=request.num_preemptions > 0,
+                        )
+
+                # Record at admission so unscheduled lookups are not counted.
+                if did_prefix_cache_lookup:
+                    self._record_prefix_cache_stats(
+                        request,
+                        num_new_local_computed_tokens,
+                    )
+
+                request = request_queue.pop_request()
+                if load_kv_async:
+                    # If loading async, allocate memory and put request
+                    # into the WAITING_FOR_REMOTE_KV state.
+                    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+                    step_skipped_waiting.prepend_request(request)
+                    # Set num_computed_tokens even though KVs are not yet loaded.
+                    # request.num_computed_tokens will not be used anywhere until
+                    # the request finished the KV transfer.
+                    #
+                    # If a transfer error is reported by the connector,
+                    # request.num_computed_tokens will be re-set accordingly in
+                    # _update_requests_with_invalid_blocks.
+                    #
+                    # When the transfer is finished, either successfully or not,
+                    # request.num_computed_tokens will correctly reflect the number
+                    # of computed tokens.
+                    # _update_waiting_for_remote_kv will then cache
+                    # only the successfully loaded tokens.
+                    request.num_computed_tokens = num_computed_tokens
+                    self._inflight_prefills.add(request)
+                    if self.needs_kv_cache_zeroing:
+                        # Skip zeroing of the blocks the async load will
+                        # overwrite; the zeroing could race the write.
+                        self._skip_zero_block_ids.update(
+                            self.kv_cache_manager.get_zeroing_block_ids_in_range(
+                                request.request_id,
+                                num_new_local_computed_tokens,
+                                num_computed_tokens,
+                            )
+                        )
+                    continue
+
+                self.running.append(request)
+                if self.log_stats:
+                    request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
+                if request.status == RequestStatus.WAITING:
+                    scheduled_new_reqs.append(request)
+                elif request.status == RequestStatus.PREEMPTED:
+                    scheduled_resumed_reqs.append(request)
+                else:
+                    raise RuntimeError(f"Invalid request status: {request.status}")
+
+                if self.lora_config and request.lora_request:
+                    scheduled_loras.add(request.lora_request.lora_int_id)
+                req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(request_id)
+                num_scheduled_tokens[request_id] = num_new_tokens
+                token_budget -= num_new_tokens
+                request.status = RequestStatus.RUNNING
+                request.num_computed_tokens = num_computed_tokens
+                if self._lb_kv_headroom is not None:
+                    reserve += estimate_request_kv_blocks(self, request, self._lb_kv_headroom.growth_tokens)
+                if pad_spec_decode:
+                    scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
+                # Only track requests that will still be prefilling after this chunk.
+                if num_computed_tokens + num_new_tokens < request.num_tokens:
+                    self._inflight_prefills.add(request)
+                # Encoder-related.
+                if encoder_inputs_to_schedule:
+                    scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
+                    # Allocate the encoder cache.
+                    for i in encoder_inputs_to_schedule:
+                        self.encoder_cache_manager.allocate(request, i)
+                        if self.ec_connector is not None:
+                            self.ec_connector.update_state_after_alloc(request, i)
+                    encoder_compute_budget = new_encoder_compute_budget
+                # Allocate for external load encoder cache
+                if external_load_encoder_input:
+                    for i in external_load_encoder_input:
+                        self.encoder_cache_manager.allocate(request, i)
+                        if self.ec_connector is not None:
+                            self.ec_connector.update_state_after_alloc(request, i)
+
+            # re-queue requests skipped in this pass ahead of older skipped items.
+            if step_skipped_waiting:
+                self.skipped_waiting.prepend_requests(step_skipped_waiting)
+
+            # DP prefill balancing: on a step that admitted prefills (release),
+            # record whether it was capacity-bound.
+            if not defer_prefills:
+                self.prefill_capacity_bound = bool(self.waiting)
+
+        # Check if the scheduling constraints are satisfied.
+        total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+        assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+
+        assert token_budget >= 0
+        assert len(self.running) <= self.max_num_running_reqs
+        # Since some requests in the RUNNING queue may not be scheduled in
+        # this step, the total number of scheduled requests can be smaller than
+        # len(self.running).
+        assert len(scheduled_new_reqs) + len(scheduled_resumed_reqs) + len(scheduled_running_reqs) <= len(self.running)
+
+        # Get the longest common prefix among all requests in the running queue.
+        # This can be potentially used for cascade attention.
+        num_common_prefix_blocks = [0] * len(self.kv_cache_config.kv_cache_groups)
+        with record_function_or_nullcontext("schedule: get_num_common_prefix_blocks"):
+            if self.running:
+                any_request_id = self.running[0].request_id
+                num_common_prefix_blocks = self.kv_cache_manager.get_num_common_prefix_blocks(any_request_id)
+
+        # Construct the scheduler output.
+        if self.use_v2_model_runner:
+            scheduled_new_reqs.extend(scheduled_resumed_reqs)
+            scheduled_resumed_reqs.clear()
+            new_reqs_data = [
+                NewRequestData.from_request(
+                    req,
+                    req_to_new_blocks[req.request_id].get_block_ids(),
+                    req._all_token_ids,
+                )
+                for req in scheduled_new_reqs
+            ]
+        else:
+            new_reqs_data = [
+                NewRequestData.from_request(req, req_to_new_blocks[req.request_id].get_block_ids())
+                for req in scheduled_new_reqs
+            ]
+
+        with record_function_or_nullcontext("schedule: make_cached_request_data"):
+            cached_reqs_data = self._make_cached_request_data(
+                scheduled_running_reqs,
+                scheduled_resumed_reqs,
+                num_scheduled_tokens,
+                scheduled_spec_decode_tokens,
+                req_to_new_blocks,
+            )
+
+        # Record the request ids that were scheduled in this step (MRV1-only).
+        if not self.use_v2_model_runner:
+            self.prev_step_scheduled_req_ids.clear()
+            self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
+
+        # Producer partial-tail hand-off for external KV connectors. Drained
+        # before the CoW retentions are released below, so the pin lands while
+        # the cow block still holds a retention ref. Without a producer-side
+        # connector nothing consumes the hand-off, so skip the drain (and its
+        # pin); the manager drops stale entries when the request's blocks are
+        # popped for free.
+        pending_partial_tail_offloads = None
+        if (
+            self._scheduler_output_supports("partial_tail_offloads")
+            and self.connector is not None
+            and self.vllm_config.kv_transfer_config is not None
+            and self.vllm_config.kv_transfer_config.is_kv_producer
+        ):
+            take_partial_tail_offloads = getattr(
+                self.kv_cache_manager,
+                "take_partial_tail_offloads",
+                None,
+            )
+            if callable(take_partial_tail_offloads):
+                pending_partial_tail_offloads = take_partial_tail_offloads() or None
+
+        kv_cache_block_copies, cow_retained_blocks = self.kv_cache_manager.take_kv_cache_block_copies()
+        if kv_cache_block_copies:
+            # The copies run with this step's execution; the first non-empty
+            # step at or after it gets seq `sched_step_seq + 1` (0-token steps
+            # do not advance the seq), and its completion implies the copies
+            # have run.
+            self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
+        pending_kv_cache_block_copies = kv_cache_block_copies or None
+
+        # Dynamic speculative decoding: compute optimal K
+        num_spec_tokens_to_schedule = self.num_spec_tokens
+        if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
+            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[len(num_scheduled_tokens)]
+
+        scheduled_encoder_input_stats = None
+        if self.log_stats and self.observability_config.enable_logging_iteration_details:
+            scheduled_encoder_input_stats = self._make_scheduled_encoder_input_stats(scheduled_encoder_inputs)
+
+        scheduler_output_kwargs = dict(
+            scheduled_new_reqs=new_reqs_data,
+            scheduled_cached_reqs=cached_reqs_data,
+            num_scheduled_tokens=num_scheduled_tokens,
+            total_num_scheduled_tokens=total_num_scheduled_tokens,
+            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+            scheduled_encoder_inputs=scheduled_encoder_inputs,
+            scheduled_encoder_input_stats=scheduled_encoder_input_stats,
+            num_common_prefix_blocks=num_common_prefix_blocks,
+            preempted_req_ids=self.reset_preempted_req_ids,
+            # finished_req_ids is an existing state in the scheduler,
+            # instead of being newly scheduled in this step.
+            # It contains the request IDs that are finished in between
+            # the previous and the current steps.
+            finished_req_ids=self.finished_req_ids,
+            free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
+            new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
+            kv_cache_block_copies=pending_kv_cache_block_copies,
+            num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+        )
+        if self._scheduler_output_supports("partial_tail_offloads"):
+            scheduler_output_kwargs["partial_tail_offloads"] = pending_partial_tail_offloads
+        if self._scheduler_output_supports("ec_manager_metadata"):
+            get_manager_metadata = getattr(
+                self.encoder_cache_manager,
+                "get_manager_metadata",
+                None,
+            )
+            if callable(get_manager_metadata):
+                scheduler_output_kwargs["ec_manager_metadata"] = get_manager_metadata()
+        scheduler_output = SchedulerOutput(**scheduler_output_kwargs)
+
+        # NOTE(Kuntai): this function is designed for multiple purposes:
+        # 1. Plan the KV cache store
+        # 2. Wrap up all the KV cache load / save ops into an opaque object
+        # 3. Clear the internal states of the connector
+        if self.connector is not None:
+            meta = self._build_kv_connector_meta(self.connector, scheduler_output)
+            scheduler_output.kv_connector_metadata = meta
+
+        # Build the connector meta for ECConnector
+        if self.ec_connector is not None:
+            ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(scheduler_output)
+            scheduler_output.ec_connector_metadata = ec_meta
+
+        # Advance the fence only for non-empty steps (those that actually
+        # write KV and have their output processed later in update_from_output).
+        if self.defer_block_free and total_num_scheduled_tokens > 0:
+            self.sched_step_seq += 1
+
+        with record_function_or_nullcontext("schedule: update_after_schedule"):
+            self._update_after_schedule(scheduler_output)
+        # delta for dyntra_lb: print optional scheduler diagnostics.
+        if self._enable_diagnostics:
+            print_scheduler_summary(self, scheduler_output)
+        return scheduler_output
+
+
+class AsyncDyntraLBScheduler(DyntraLBScheduler, AsyncScheduler):
+    """DyntraLB scheduler with vLLM's asynchronous scheduling semantics."""
+
+    pass

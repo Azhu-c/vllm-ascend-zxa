@@ -1,0 +1,23 @@
+{
+  "scheduler_config": {
+    "recompute_scheduler_enable": false,
+    "dyntra_lb_config": {
+      "enabled": true,
+      "enable_diagnostics": false,
+      "mode": "static",
+      "start_step": 0,
+      "end_step": -1,
+      "balance_interval": 1,
+      "max_pause_steps": 4,
+      "min_run_steps": 4,
+      "max_pauses_per_rank": 1,
+      "min_throughput_gain": 0.02,
+      "dynamic_cp_config": {"enabled": false}
+    },
+    "dyntra_lb_kv_guard": {
+      "enabled": true,
+      "max_usage_ratio": 0.95,
+      "growth_tokens": 128
+    }
+  }
+}
