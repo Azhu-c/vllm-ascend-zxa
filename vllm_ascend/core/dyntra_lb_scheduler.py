@@ -31,7 +31,7 @@ from vllm.v1.utils import record_function_or_nullcontext
 from vllm_ascend.core.dyntra_lb_config import DyntraLBConfig
 from vllm_ascend.core.dyntra_lb_kv_guard import KVAdmissionGuard
 from vllm_ascend.core.dyntra_lb_policy import DyntraLBPausePolicy
-from vllm_ascend.core.kv_blocks_routing import (
+from vllm_ascend.core.kv_blocks_headroom import (
     estimate_request_kv_blocks,
     headroom_config,
     kv_pool_headroom,
@@ -149,7 +149,6 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         self.lb_freeze: bool = False
         self._lb_paused_req_ids: set[str] = set()
         self._lb_kv_headroom = headroom_config(vllm_config)
-        self._lb_kv_waiting_for_blocks = False
         self._lb_kv_prefetch_enabled: bool = False
         self._lb_admission_candidates: list[Request] = []
         self._lb_admit_req_ids: set[str] | None = None
@@ -335,7 +334,6 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 return False
             budget -= estimate_request_kv_blocks(self, candidate, 0)
             if budget < 0:
-                self._lb_kv_waiting_for_blocks = True
                 return False
         return True
 
@@ -652,7 +650,6 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
-        self._lb_kv_waiting_for_blocks = False
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1189,7 +1186,6 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
                     if self._lb_kv_headroom is not None or self._lb_kv_guard is not None:
-                        self._lb_kv_waiting_for_blocks = True
                         victim = self._reclaim_idle_paused_kv(scheduled_timestamp)
                         if victim is not None:
                             preempted_reqs.append(victim)

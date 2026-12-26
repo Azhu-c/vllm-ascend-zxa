@@ -116,10 +116,16 @@ Optional KV-aware routing selects a rank for each new request before scheduling.
 For a single API server with internal Decode DP, set
 `VLLM_ASCEND_KV_BLOCKS_ROUTING=1` and keep `VLLM_ASCEND_BALANCEROUTE=0`.
 Use `VLLM_ASCEND_KV_BLOCKS_LOG=0` to suppress per-request route logs.
-Routing uses a global snapshot by default. Setting the optional sibling
-`scheduler_config.kv_blocks_headroom` selects local pressure reports and
-adds the admission budget to the planner snapshot. All ranks must agree on
-this setting.
+Each routed request uses a fresh global snapshot of running and waiting
+logical KV blocks. The router honors explicit rank assignments and rotates
+among ties. Physical KV headroom has no effect on rank selection.
+
+The optional sibling `scheduler_config.kv_blocks_headroom` reserves physical
+blocks for prefetch, admission and swaps. It adds a budget to the planner
+snapshot and the scheduler checks it again before pausing a request. All
+Decode ranks must agree on this setting. Omit it to disable this extra
+budget or use `{}` for `reserve_fraction=0.05` and `growth_tokens=16`.
+Existing configurations can keep `report_interval_ms`. It has no effect.
 
 ## Static and dynamic modes
 

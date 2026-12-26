@@ -20,7 +20,7 @@ def test_decode_profile_disables_cp_without_disabling_lb():
     assert not DyntraLBConfig({"enabled": True}).dynamic_cp_config.enabled
     assert not DyntraLBConfig().enabled
     assert KVGuardConfig.from_vllm_config(NS(additional_config=data)).enabled
-    assert route.headroom_config(NS(additional_config=data)) is None
+    assert load_source("kv_blocks_headroom").headroom_config(NS(additional_config=data)) is None
     assert not any(key.startswith("cp_") for key in config.planner_options(None))
 
 
@@ -81,7 +81,6 @@ def test_route_counts_both_queues_and_honors_pins():
     assert route.choose_rank(totals, 0, None) == 1
     assert route.choose_rank(totals, 0, 0) == 0
     assert route.choose_rank([2, 2], 1, None) == 1
-    assert route.choose_rank(totals, 0, None, [0, 1]) == 0
 
 
 @pytest.mark.parametrize("corrupt", [{"block_size": 8}, {"rank": 2}, {"waiting_blocks": [-1]}])
@@ -90,6 +89,16 @@ def test_invalid_or_mixed_rank_data_fails(corrupt):
     second = {**first, "rank": 1, **corrupt}
     with pytest.raises(RuntimeError):
         route.validate_states([first, second], [0, 1])
+
+
+def test_router_does_not_parse_scheduler_headroom():
+    parallel = NS(data_parallel_size=2, data_parallel_external_lb=False, data_parallel_hybrid_lb=False)
+    cfg = NS(parallel_config=parallel, kv_transfer_config=NS(kv_role="kv_consumer"))
+    # Only the scheduler is responsible for validating its own policy.
+    cfg.additional_config = {"scheduler_config": {"kv_blocks_headroom": {"reserve_fraction": 1}}}
+    route.validate_config(cfg, 1)
+    with pytest.raises(ValueError, match="reserve_fraction"):
+        load_source("kv_blocks_headroom").headroom_config(cfg)
 
 
 def test_routing_requirements():

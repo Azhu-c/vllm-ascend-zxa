@@ -164,7 +164,6 @@ def scheduler(maximum=64, free=1000, connector=True):
         _enable_diagnostics=True,
         scheduler_reserve_full_isl=True,
         _lb_paused_req_ids=set(),
-        _lb_kv_waiting_for_blocks=False,
         lb_freeze=False,
         completed=set(),
         paused=[],

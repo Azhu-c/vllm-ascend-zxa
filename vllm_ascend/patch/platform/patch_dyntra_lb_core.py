@@ -33,7 +33,7 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     get_dyntra_lb_request_block_num,
 )
 from vllm_ascend.core.dyntra_lb_wire import RankSnapshot
-from vllm_ascend.core.kv_blocks_routing import (
+from vllm_ascend.core.kv_blocks_headroom import (
     estimate_request_kv_blocks,
     headroom_config,
     kv_pool_headroom,

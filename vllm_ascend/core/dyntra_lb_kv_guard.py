@@ -222,7 +222,6 @@ class KVAdmissionGuard:
                 )
             else:
                 self.blocked += 1
-                scheduler._lb_kv_waiting_for_blocks = True
                 self._log(scheduler, phase, request.request_id, "wait", free, need, reserve, capacity)
                 return None
 
@@ -232,7 +231,6 @@ class KVAdmissionGuard:
         result = manager.allocate_slots(request, num_new_tokens, **kwargs)
         if result is None:
             self.blocked += 1
-            scheduler._lb_kv_waiting_for_blocks = True
             self._log(scheduler, phase, request.request_id, "native_wait", free, need, reserve, capacity)
         return result
 
@@ -265,7 +263,6 @@ class KVAdmissionGuard:
         if need == 0 or need + reserve <= free:
             return True
         self.blocked += 1
-        scheduler._lb_kv_waiting_for_blocks = True
         self._log(
             scheduler,
             "plan",

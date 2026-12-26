@@ -9,8 +9,8 @@ import pytest
 from source_modules import load_source
 
 
-@pytest.fixture
-def client(monkeypatch):
+@pytest.fixture(params=[None, {}, {"reserve_fraction": 0.99, "growth_tokens": 4096, "report_interval_ms": 1}])
+def client(monkeypatch, request):
     # Import the extension without installing any global vLLM hooks.
     for key in ("ROUTING", "LOG", "STEP_LOG"):
         monkeypatch.setenv("VLLM_ASCEND_KV_BLOCKS_" + key, "0")
@@ -51,6 +51,8 @@ def client(monkeypatch):
 
     parallel = NS(data_parallel_size=2, data_parallel_external_lb=False, data_parallel_hybrid_lb=False)
     config = NS(parallel_config=parallel, kv_transfer_config=NS(kv_role="kv_consumer"), additional_config={})
+    if request.param is not None:
+        config.additional_config["scheduler_config"] = {"kv_blocks_headroom": request.param}
     return Client(config, None, False)
 
 
@@ -67,6 +69,17 @@ def test_serialized_fresh_pull_and_pinned_rank(client):
         await client.add_request_async(request("c"))
         assert client.calls == [0, 1] * 3
         assert client.sent == [("a", b"D1"), ("b", b"D0"), ("c", b"D0")]
+
+    asyncio.run(run())
+
+
+def test_ties_rotate_on_every_fresh_snapshot(client):
+    async def run():
+        client.loads = [20, 20]
+        for name in ("a", "b", "c"):
+            await client.add_request_async(request(name))
+        assert client.sent == [("a", b"D0"), ("b", b"D1"), ("c", b"D0")]
+        assert client.calls == [0, 1] * 3
 
     asyncio.run(run())
 

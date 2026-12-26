@@ -48,7 +48,13 @@ export VLLM_ASCEND_KV_BLOCKS_STEP_LOG=0
 export VLLM_ASCEND_BALANCEROUTE=0
 ```
 
-示例省略了 `kv_blocks_headroom`，此时路由器在分发前收集所有 rank 的运行和等待负载，尊重显式指定的 rank。关闭路由时将 `VLLM_ASCEND_KV_BLOCKS_ROUTING` 置为 0。日志开关独立生效。路由扩展校验 vLLM 的引擎和客户端源码，支持本项目登记的 `0351e9aa1` 和 `58d3918` 源文件。若出现校验错误，先核对实际加载的 vLLM 路径和本地修改。
+开启 KV 路由后，每个请求分发前都会收集各 rank 的运行和等待队列快照，优先选择逻辑 KV 块总数最少的 rank。负载相同时轮转，显式指定 rank 时遵循指定值。关闭路由时将 `VLLM_ASCEND_KV_BLOCKS_ROUTING` 置为 0。日志开关独立生效。路由扩展校验 vLLM 的引擎和客户端源码，支持本项目登记的 `0351e9aa1`、`58d3918` 和 `568afb3` 源文件。若出现校验错误，先核对实际加载的 vLLM 路径和本地修改。
+
+## 调度时的 KV 余量
+
+可在所有 Decode rank 的 `scheduler_config` 下加入 `"kv_blocks_headroom": {"reserve_fraction": 0.05, "growth_tokens": 16}`。省略时关闭这项额外保护，空对象使用上述默认值。原有的 `dyntra_lb_kv_guard` 独立生效。
+
+DyntraLB 在预取、请求准入和换入换出时预留物理 KV 块，并在暂停运行请求前复查换入预算。入口路由只看逻辑负载，不读取这项配置，也不订阅余量报告。旧配置的 `report_interval_ms` 仍可保留，已无调度或路由效果。
 
 ## 代码和验证
 

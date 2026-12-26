@@ -150,7 +150,6 @@ def scheduler(capacity=100, free=None, ratio=0.9, growth=0, groups=1, lookahead=
         _inflight_prefills=set(),
         current_step=1,
         num_lookahead_tokens=lookahead,
-        _lb_kv_waiting_for_blocks=False,
         _lb_paused_req_ids=set(),
         _lb_kv_headroom=None,
         requests={},
@@ -189,6 +188,20 @@ class GuardTests(unittest.TestCase):
         s = scheduler(capacity=3237, ratio=0.95)
         self.assertEqual(s._lb_kv_guard._capacity(s), (3237, 162))
 
+    def test_headroom_preserves_running_growth_watermark_and_inflight(self):
+        headroom = load_source("kv_blocks_headroom")
+        s = scheduler(capacity=100, free=40)
+        s._inflight_prefill_reserved_blocks = lambda: 3
+        config = s.vllm_config.additional_config["scheduler_config"]
+        config["kv_blocks_headroom"] = {"reserve_fraction": 0.10, "growth_tokens": 16}
+        policy = headroom.headroom_config(s.vllm_config)
+        self.assertEqual(headroom.local_admission_reserve(s, 10), 0)
+        active(s, tokens=128)
+        self.assertEqual(headroom.kv_pool_headroom(s, policy), (40, 11))
+        s.kv_cache_manager.watermark_blocks = 12
+        free, reserve = headroom.kv_pool_headroom(s, policy)
+        self.assertEqual(free - headroom.local_admission_reserve(s, reserve), 24)
+
     def test_equal_budget_passes(self):
         s = scheduler(free=50)
         active(s)
@@ -200,7 +213,7 @@ class GuardTests(unittest.TestCase):
         active(s)
         self.assertIsNone(allocate(s, Request("new", 41 * 128)))
         self.assertEqual(s.kv_cache_manager.allocations, [])
-        self.assertTrue(s._lb_kv_waiting_for_blocks)
+        self.assertEqual(s._lb_kv_guard.blocked, 1)
 
     def test_successive_candidates_share_one_real_free_pool(self):
         s = scheduler(free=60)
